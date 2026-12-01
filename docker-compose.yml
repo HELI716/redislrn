@@ -1,0 +1,68 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-redislrn}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-redislrn}
+      POSTGRES_DB: ${POSTGRES_DB:-redislrn}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-redislrn}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--notify-keyspace-events", "KEA"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build: ./app
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-redislrn}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-redislrn}
+      POSTGRES_DB: ${POSTGRES_DB:-redislrn}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-1800}
+      PORT: 3000
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  monitor:
+    build: ./app
+    command: ["python", "src/monitor.py"]
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-redislrn}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-redislrn}
+      POSTGRES_DB: ${POSTGRES_DB:-redislrn}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  pgdata:
