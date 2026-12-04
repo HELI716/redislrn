@@ -2,10 +2,14 @@
 
 It listens for key events on the database Redis assigns by default (db 0)
 and, for session keys, writes an audit row tagged origin='redis-keyspace' --
-as opposed to the 'app' origin the Flask process logs for actions it drove
+as opposed to the 'app' origin the auth-service logs for actions it drove
 itself (login, logout, access). An 'expired' event means the session's TTL
 ran out: Redis has already dropped the key, but Postgres keeps the record,
 which is the data-retention behaviour this app demonstrates.
+
+It logs every key event it sees to stdout regardless of prefix (so cart:*
+TTL activity from the cart-service is visible too), but only session:* keys
+get a row written into session_events -- that table is auth-service-owned.
 """
 import os
 import redis

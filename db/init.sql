@@ -1,3 +1,7 @@
+-- ============================================================
+-- auth-service tables
+-- ============================================================
+
 -- Users: durable identity store (source of truth for credentials)
 CREATE TABLE users (
     userid        SERIAL PRIMARY KEY,
@@ -39,3 +43,59 @@ CREATE TABLE session_events (
 
 CREATE INDEX idx_session_events_session_id ON session_events(session_id);
 CREATE INDEX idx_session_events_occurred_at ON session_events(occurred_at DESC);
+
+-- ============================================================
+-- profile-service tables
+-- ============================================================
+
+CREATE TABLE profiles (
+    userid     INTEGER PRIMARY KEY REFERENCES users(userid) ON DELETE CASCADE,
+    full_name  TEXT,
+    phone      TEXT,
+    address    TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- ============================================================
+-- product-service tables
+-- ============================================================
+
+CREATE TABLE products (
+    id          SERIAL PRIMARY KEY,
+    name        TEXT NOT NULL,
+    description TEXT,
+    price_cents INTEGER NOT NULL,
+    stock       INTEGER NOT NULL DEFAULT 0,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+INSERT INTO products (name, description, price_cents, stock) VALUES
+    ('Mechanical Keyboard', 'Hot-swappable, brown switches', 7999, 25),
+    ('USB-C Hub', '7-in-1, HDMI + 100W passthrough', 2999, 50),
+    ('27" Monitor', '1440p IPS, 144Hz', 24999, 15),
+    ('Webcam', '1080p with privacy shutter', 3499, 40),
+    ('Desk Mat', 'XL, water-resistant surface', 1499, 100);
+
+-- ============================================================
+-- history-service tables (orders placed via checkout)
+-- ============================================================
+
+CREATE TABLE orders (
+    id          SERIAL PRIMARY KEY,
+    userid      INTEGER NOT NULL REFERENCES users(userid) ON DELETE CASCADE,
+    total_cents INTEGER NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX idx_orders_userid ON orders(userid);
+
+CREATE TABLE order_items (
+    id           SERIAL PRIMARY KEY,
+    order_id     INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    product_id   INTEGER NOT NULL,
+    product_name TEXT NOT NULL,
+    qty          INTEGER NOT NULL,
+    price_cents  INTEGER NOT NULL
+);
+
+CREATE INDEX idx_order_items_order_id ON order_items(order_id);

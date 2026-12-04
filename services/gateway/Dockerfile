@@ -2,12 +2,14 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-COPY requirements.txt ./
+COPY services/gateway/requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY src ./src
+COPY common ./common
+COPY services/gateway/src ./src
 
 ENV PYTHONUNBUFFERED=1
-EXPOSE 3000
+ENV PYTHONPATH=/app
+EXPOSE 8080
 
 CMD ["python", "src/app.py"]

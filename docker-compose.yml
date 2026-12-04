@@ -27,8 +27,56 @@ services:
       timeout: 5s
       retries: 10
 
-  app:
-    build: ./app
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    environment:
+      # A non-"guest" user: RabbitMQ restricts the literal "guest" account to
+      # loopback connections only, which breaks container-to-container AMQP.
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-redislrn}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-redislrn}
+    ports:
+      - "5672:5672"     # AMQP
+      - "15672:15672"   # management UI (http://localhost:15672)
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ---------------------------------------------------------------------
+  # api-gateway: the only HTTP-facing service. Holds no DB/Redis clients of
+  # its own -- every piece of work is an RPC call over RabbitMQ to one of
+  # the backend services below.
+  # ---------------------------------------------------------------------
+  gateway:
+    build:
+      context: .
+      dockerfile: services/gateway/Dockerfile
+    environment:
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_USER: ${RABBITMQ_USER:-redislrn}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-redislrn}
+      PORT: 8080
+    ports:
+      - "8090:8080"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      auth:
+        condition: service_started
+      profile:
+        condition: service_started
+      product:
+        condition: service_started
+      cart:
+        condition: service_started
+      history:
+        condition: service_started
+
+  auth:
+    build:
+      context: .
+      dockerfile: services/auth/Dockerfile
     environment:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: 5432
@@ -38,18 +86,100 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: 6379
       SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-1800}
-      PORT: 3000
-    ports:
-      - "3000:3000"
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_USER: ${RABBITMQ_USER:-redislrn}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-redislrn}
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+  profile:
+    build:
+      context: .
+      dockerfile: services/profile/Dockerfile
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-redislrn}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-redislrn}
+      POSTGRES_DB: ${POSTGRES_DB:-redislrn}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_USER: ${RABBITMQ_USER:-redislrn}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-redislrn}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+  product:
+    build:
+      context: .
+      dockerfile: services/product/Dockerfile
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-redislrn}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-redislrn}
+      POSTGRES_DB: ${POSTGRES_DB:-redislrn}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_USER: ${RABBITMQ_USER:-redislrn}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-redislrn}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+  cart:
+    build:
+      context: .
+      dockerfile: services/cart/Dockerfile
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      CART_TTL_SECONDS: ${CART_TTL_SECONDS:-604800}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_USER: ${RABBITMQ_USER:-redislrn}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-redislrn}
+    depends_on:
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+  history:
+    build:
+      context: .
+      dockerfile: services/history/Dockerfile
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-redislrn}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-redislrn}
+      POSTGRES_DB: ${POSTGRES_DB:-redislrn}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_USER: ${RABBITMQ_USER:-redislrn}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-redislrn}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
 
   monitor:
-    build: ./app
-    command: ["python", "src/monitor.py"]
+    build:
+      context: .
+      dockerfile: services/monitor/Dockerfile
     environment:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: 5432
@@ -63,6 +193,7 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    restart: unless-stopped
 
 volumes:
   pgdata:
