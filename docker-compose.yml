@@ -89,12 +89,15 @@ services:
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_USER: ${RABBITMQ_USER:-redislrn}
       RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-redislrn}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
       rabbitmq:
+        condition: service_healthy
+      kafka:
         condition: service_healthy
     restart: unless-stopped
 
@@ -149,10 +152,13 @@ services:
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_USER: ${RABBITMQ_USER:-redislrn}
       RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-redislrn}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
     depends_on:
       redis:
         condition: service_healthy
       rabbitmq:
+        condition: service_healthy
+      kafka:
         condition: service_healthy
     restart: unless-stopped
 
@@ -169,10 +175,13 @@ services:
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_USER: ${RABBITMQ_USER:-redislrn}
       RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-redislrn}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
     depends_on:
       postgres:
         condition: service_healthy
       rabbitmq:
+        condition: service_healthy
+      kafka:
         condition: service_healthy
     restart: unless-stopped
 
@@ -195,5 +204,117 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # ---------------------------------------------------------------------
+  # Event logging / monitoring pipeline: services -> Kafka -> event-indexer
+  # -> Elasticsearch -> Kibana. Separate from everything above: no Postgres
+  # involved on this path at all. See README for the retention design.
+  # ---------------------------------------------------------------------
+  kafka:
+    image: apache/kafka:4.3.2
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # Default is 5 minutes -- too slow to watch retention enforcement in a
+      # demo, so the background cleanup thread runs every 10s instead.
+      KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS: 10000
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms512m"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 20s
+
+  # One-shot: creates service-events with the 30-day / 500MiB retention caps,
+  # then exits. Safe to re-run (--if-not-exists).
+  kafka-init:
+    image: apache/kafka:4.3.2
+    depends_on:
+      kafka:
+        condition: service_healthy
+    volumes:
+      - ./kafka/create-topics.sh:/create-topics.sh:ro
+    environment:
+      SERVICE_EVENTS_TOPIC: ${SERVICE_EVENTS_TOPIC:-service-events}
+      KAFKA_RETENTION_MS: ${KAFKA_RETENTION_MS:-2592000000}     # 30 days
+      KAFKA_RETENTION_BYTES: ${KAFKA_RETENTION_BYTES:-524288000} # 500 MiB
+      KAFKA_SEGMENT_BYTES: ${KAFKA_SEGMENT_BYTES:-10485760}      # 10 MiB segments
+    entrypoint: ["/bin/bash", "/create-topics.sh"]
+    restart: "no"
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      xpack.ml.enabled: "false"
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+    ports:
+      - "9200:9200"
+    volumes:
+      - esdata:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.15.0
+    environment:
+      ELASTICSEARCH_HOSTS: http://elasticsearch:9200
+      XPACK_SECURITY_ENABLED: "false"
+    ports:
+      - "5601:5601"
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+
+  event-indexer:
+    build:
+      context: .
+      dockerfile: services/event-indexer/Dockerfile
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      SERVICE_EVENTS_TOPIC: ${SERVICE_EVENTS_TOPIC:-service-events}
+      CONSUMER_GROUP: es-indexer
+      ELASTICSEARCH_URL: http://elasticsearch:9200
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      elasticsearch:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # On-demand only (docker compose --profile tools run --rm loadgen): floods
+  # service-events with padded synthetic messages to exceed the 500MiB cap.
+  loadgen:
+    build:
+      context: .
+      dockerfile: services/loadgen/Dockerfile
+    profiles: ["tools"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      SERVICE_EVENTS_TOPIC: ${SERVICE_EVENTS_TOPIC:-service-events}
+      FLOOD_TARGET_BYTES: ${FLOOD_TARGET_BYTES:-629145600}
+      FLOOD_PAYLOAD_BYTES: ${FLOOD_PAYLOAD_BYTES:-51200}
+    depends_on:
+      kafka:
+        condition: service_healthy
+
 volumes:
   pgdata:
+  esdata:

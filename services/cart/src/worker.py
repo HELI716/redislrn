@@ -2,6 +2,7 @@ import os
 
 from redis_client import redis_client
 from common.rpc import RpcServer, RpcError
+from common.events import publish
 
 CART_TTL_SECONDS = int(os.environ.get("CART_TTL_SECONDS", "604800"))  # 7 days: cart abandonment window
 
@@ -36,6 +37,7 @@ def handle_add_item(payload):
     key = _key(user_id)
     redis_client.hincrby(key, str(product_id), qty)
     redis_client.expire(key, CART_TTL_SECONDS)
+    publish("cart_item_added", "cart", user_id=user_id, product_id=product_id, qty=qty)
     return _read_cart(user_id)
 
 
@@ -47,6 +49,7 @@ def handle_remove_item(payload):
 
     key = _key(user_id)
     redis_client.hdel(key, str(product_id))
+    publish("cart_item_removed", "cart", user_id=user_id, product_id=product_id)
     return _read_cart(user_id)
 
 
@@ -55,6 +58,7 @@ def handle_clear_cart(payload):
     if not user_id:
         raise RpcError("user_id is required", status=400)
     redis_client.delete(_key(user_id))
+    publish("cart_cleared", "cart", user_id=user_id)
     return {"items": {}, "ttlRemaining": None}
 
 

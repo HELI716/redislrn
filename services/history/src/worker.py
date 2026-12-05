@@ -1,5 +1,6 @@
 import db
 from common.rpc import RpcServer, RpcError
+from common.events import publish
 
 
 def handle_create_order(payload):
@@ -25,6 +26,11 @@ def handle_create_order(payload):
                        VALUES (%s, %s, %s, %s, %s)""",
                     (order_id, item["product_id"], item["product_name"], item["qty"], item["price_cents"]),
                 )
+
+    publish(
+        "order_placed", "history",
+        user_id=user_id, order_id=order_id, total_cents=total_cents, item_count=len(items),
+    )
 
     return {
         "order": {

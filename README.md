@@ -1,6 +1,6 @@
 # redislrn
 
-Small e-commerce-shaped microservice app, built for learning Docker + Redis + RabbitMQ.
+Small e-commerce-shaped microservice app, built for learning Docker + Redis + RabbitMQ + Kafka.
 
 ## Architecture
 
@@ -48,6 +48,121 @@ arrives (or times out after 10s, surfaced to the client as a 504).
   separate `monitor` process caught it straight from Redis's own notifications
   (set/expire/del/expired). An `expired` event with no matching `app` event means Redis
   alone ended that session via TTL — nobody logged out.
+
+## Event logging / monitoring (Kafka -> Elasticsearch)
+
+A second, independent pipeline, separate from the RabbitMQ RPC calls above:
+
+```
+auth / cart / history  --publish-->  Kafka "service-events" topic
+                                            |
+                                     event-indexer (consumer group "es-indexer")
+                                            |
+                                      Elasticsearch (events-YYYY.MM.DD, daily index)
+                                            |
+                                         Kibana (http://localhost:5601)
+```
+
+RabbitMQ (above) is for *synchronous request/reply* between services -- the gateway blocks
+for an answer. Kafka (this pipeline) is for *one-way, replayable event logging* -- a service
+fires an event and moves on, never waiting for a reply, and any number of independent
+consumers could read the same durable log (here there's one: `event-indexer`). No Postgres
+involved anywhere in this path; Elasticsearch is the only store, by design.
+
+**What publishes:** `auth` (`user_registered`, `user_logged_in`, `user_logged_out`), `cart`
+(`cart_item_added`, `cart_item_removed`, `cart_cleared`), `history` (`order_placed`). See
+`common/events.py` -- publishing is fire-and-forget and never breaks the business request
+that triggered it.
+
+**What consumes:** `event-indexer` (`services/event-indexer`) reads `service-events` in
+batches, bulk-indexes into Elasticsearch, and only commits its Kafka offsets *after* a batch
+is durably indexed (at-least-once delivery -- if Elasticsearch is down, it blocks and retries
+the same batch rather than silently dropping it).
+
+### Retention design: 30 days OR 500MiB, whichever hits first
+
+The topic (`kafka/create-topics.sh`, run once by the one-shot `kafka-init` container) is
+created with:
+
+```
+retention.ms    = 2,592,000,000   (30 days)
+retention.bytes = 524,288,000     (500 MiB)
+segment.bytes   = 10,485,760      (10 MiB)
+```
+
+Two things worth understanding:
+
+- **`retention.bytes` is per-partition, not per-topic.** This topic has exactly 1 partition,
+  so the per-partition cap *is* the topic's total cap here. Add more partitions later and
+  you'd be multiplying this budget, not sharing it.
+- **Kafka only ever deletes whole, closed (*"rolled"*) segment files** -- never the single
+  currently-active segment it's still writing to. The default `segment.bytes` (1 GiB) is
+  bigger than our entire 500MiB budget, so with the default you'd *never* see enforcement at
+  this scale -- the active segment would never even roll. Setting `segment.bytes=10MiB` means
+  the log rolls into a new segment every ~10MiB, so once the topic's total size crosses
+  500MiB, Kafka has plenty of old, closed, deletable segments to actually delete.
+
+Whichever limit -- 30 days old, or 500MiB total -- is hit *first* triggers deletion of the
+**oldest** segment(s). The broker checks this every 10s here (`KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS`,
+default is 5 minutes -- too slow to watch in a demo).
+
+### Watch it actually happen
+
+```bash
+# flood the topic with ~600MiB of padded synthetic events (well over the 500MiB cap)
+docker compose --profile tools run --rm loadgen
+
+# watch the topic's real on-disk size and segment count
+docker compose exec kafka du -sh /tmp/kafka-logs/service-events-0/
+docker compose exec kafka ls -la /tmp/kafka-logs/service-events-0/ | head -20
+
+# ask the broker directly what it thinks the log size is
+docker compose exec kafka /opt/kafka/bin/kafka-log-dirs.sh --bootstrap-server localhost:9092 --describe --topic-list service-events
+```
+
+You should see the topic's total size plateau around/under ~500MiB even though you published
+~600MiB -- the oldest segments got deleted out from under you. **Where did that data actually
+go?** It depends on whether `event-indexer` had already consumed-and-committed those messages
+before Kafka rolled past them:
+
+- If `event-indexer` was keeping up (the normal case -- check with the consumer-lag command
+  below), every one of those events is already durably sitting in Elasticsearch. Kafka
+  deleting its own copy costs you nothing -- ES is the long-term store, Kafka was only ever
+  the delivery pipe.
+- If `event-indexer` were stopped or badly lagging for long enough that Kafka rolled past
+  messages it hadn't read yet, **those events are gone forever** -- Kafka can't hand over
+  what it no longer has on disk, and Elasticsearch never got a copy either, since it only
+  gets what the indexer explicitly ships it.
+
+That second case is the real lesson, and the actual point of a "monitoring setup": **the
+thing to alert on is consumer lag approaching the retention window**, not anything in
+Elasticsearch itself.
+
+```bash
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh \
+  --bootstrap-server localhost:9092 --describe --group es-indexer
+```
+`LAG` here is how many messages `event-indexer` hasn't read yet. If that number is small and
+shrinking, you're safe. If it's large and growing, you're racing the retention window toward
+permanent data loss -- in a production system this is exactly the metric you'd put an alert on.
+
+### Explore it in Kibana
+
+Open `http://localhost:5601` -> **Stack Management -> Data Views** -> create one matching
+`events-*` (time field: `occurred_at`). Then **Discover** to browse/filter events, or build a
+dashboard (count of `order_placed` over time, etc.) -- that's your monitoring setup.
+
+### One-time host prerequisite
+
+Elasticsearch refuses to start unless the **host's** kernel allows enough memory-mapped
+areas:
+```bash
+sudo sysctl -w vm.max_map_count=262144
+```
+This resets on reboot. To make it permanent:
+```bash
+echo "vm.max_map_count=262144" | sudo tee -a /etc/sysctl.conf
+```
 
 ## Run it
 

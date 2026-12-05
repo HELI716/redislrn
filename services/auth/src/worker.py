@@ -4,6 +4,7 @@ import psycopg2
 import db
 import session_service
 from common.rpc import RpcServer, RpcError
+from common.events import publish
 
 SALT_ROUNDS = 10
 
@@ -25,6 +26,8 @@ def handle_register(payload):
         )
     except psycopg2.errors.UniqueViolation:
         raise RpcError("username or email already taken", status=409)
+
+    publish("user_registered", "auth", user_id=user["userid"], username=username, email=email)
     return {"user": user}
 
 
@@ -41,13 +44,15 @@ def handle_login(payload):
     if not user or not bcrypt.checkpw(password.encode("utf-8"), user["password_hash"].encode("utf-8")):
         raise RpcError("invalid credentials", status=401)
 
-    return session_service.create_session(
+    session = session_service.create_session(
         user_id=user["userid"],
         username=user["username"],
         email=user["email"],
         ip=payload.get("ip"),
         user_agent=payload.get("user_agent"),
     )
+    publish("user_logged_in", "auth", user_id=user["userid"], username=user["username"], ip=payload.get("ip"))
+    return session
 
 
 def handle_get_session(payload):
@@ -66,7 +71,9 @@ def handle_logout(payload):
     if not session_id:
         raise RpcError("session_id is required", status=400)
 
+    session = session_service.get_session(session_id)
     session_service.destroy_session(session_id, reason="logout")
+    publish("user_logged_out", "auth", user_id=session.get("userId") if session else None)
     return {"message": "logged out"}
 
 
